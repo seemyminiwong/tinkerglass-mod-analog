@@ -36,6 +36,7 @@
 #define QUIT_MS     SERVICE_MS(900)     /* for a child to stop by itself; tgd gives us 3 s in all */
 #define STALE_MS    SERVICE_MS(6000)    /* the picture writes its status every 3 s at least */
 #define STEADY_MS   SERVICE_MS(30000)   /* ran this long: earlier failures don't count */
+#define PANEL_MS    SERVICE_MS(1500)    /* for the panel helper */
 #define MAX_FAILS   4
 
 typedef enum { W_NOTHING, W_DIGITAL, W_VIEW, W_SCAN } what_t;
@@ -119,28 +120,61 @@ static void log_cap(int fd, off_t max) {
     if (fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_size > max && ftruncate(fd, 0) == 0) lseek(fd, 0, SEEK_SET);
 }
 
-static pid_t spawn(const char *self, const want_t *w) {
-    char mhz[16], exe[300];
-    const ssize_t k = readlink(self, exe, sizeof exe - 1);      /* by its real name, for ps */
-    if (k > 0) { exe[k] = 0; self = exe; }
-    snprintf(mhz, sizeof mhz, "%d", w->mhz);
-    const char *view[] = { self, "-f", mhz, "-s", F.status, "-n", w->name, NULL };
-    const char *scan[] = { self, "scan", F.scan, w->common ? "common" : "all", NULL };
+static const char *real_name(const char *self, char *exe, size_t n) {    /* by its real name, for ps */
+    const ssize_t k = readlink(self, exe, n - 1);
+    if (k <= 0) return self;
+    exe[k] = 0;
+    return exe;
+}
+
+static pid_t run_self(const char *self, const char *const *argv) {
     const pid_t us = getpid(), p = fork();
     if (p == 0) {
-        prctl(PR_SET_PDEATHSIG, SIGTERM);       /* a killed service takes the picture with it */
+        prctl(PR_SET_PDEATHSIG, SIGTERM);       /* a killed service takes the child with it */
         if (getppid() != us) _exit(127);        /* it was killed before that */
-        execv(self, (char *const *)(w->what == W_VIEW ? view : scan));
+        execv(self, (char *const *)argv);
         _exit(127);
     }
     return p;
 }
 
-static void finish(pid_t p) {
-    if (p <= 0) return;
+static pid_t spawn(const char *self, const want_t *w) {
+    char mhz[16], exe[300];
+    self = real_name(self, exe, sizeof exe);
+    snprintf(mhz, sizeof mhz, "%d", w->mhz);
+    const char *view[] = { self, "-f", mhz, "-s", F.status, "-n", w->name, NULL };
+    const char *scan[] = { self, "scan", F.scan, w->common ? "common" : "all", NULL };
+    return run_self(self, w->what == W_VIEW ? view : scan);
+}
+
+/* 1 when the child did not end by itself: a picture then could not give the panel its mode back (screen.c) */
+static int finish(pid_t p) {
+    int st = 0;
+    if (p <= 0) return 0;
     kill(p, SIGTERM);
-    for (int64_t end = mono_ms() + QUIT_MS; mono_ms() < end; usleep(10000)) if (waitpid(p, NULL, WNOHANG) == p) return;
+    for (int64_t end = mono_ms() + QUIT_MS; mono_ms() < end; usleep(10000))
+        if (waitpid(p, &st, WNOHANG) == p) return WIFSIGNALED(st);
     say("pid %d does not stop; killing it", (int)p);
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    return 1;
+}
+
+/* A picture that was killed or crashed left the panel on its own timing, and DJI's player then stands still
+ * (screen.c, MODE_OWN). A short helper puts the panel's mode back; one that hangs is not waited for long. */
+static void panel_back(const char *self) {
+    char exe[300];
+    self = real_name(self, exe, sizeof exe);
+    const char *argv[] = { self, "panel", NULL };
+    const pid_t p = run_self(self, argv);
+    if (p < 0) { say("the panel's mode cannot be put back: %s", strerror(errno)); return; }
+    int st = 0;
+    for (int64_t end = mono_ms() + PANEL_MS; mono_ms() < end; usleep(10000)) {
+        if (waitpid(p, &st, WNOHANG) != p) continue;
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) say("the panel's mode may not be back (%d)", st);
+        return;
+    }
+    say("the panel helper does not finish; killing it");
     kill(p, SIGKILL);
     waitpid(p, NULL, 0);
 }
@@ -187,6 +221,7 @@ int service(const char *dir, const char *self, const char *hook, volatile int *s
     pid_t child = 0;
     int fails = 0, rc = 0, paused = 0, taken, unfit = 0;         /* unfit: the last load failed */
     int hushed = 0;                     /* DJI's 2.4 GHz module was asked to be quiet, once */
+    int view = 0, panel = 0;            /* the child is a picture; a picture ended without putting the panel back */
     /* spent: since its load the radio streamed 20 MHz, or gave a search nothing. A 10 MHz stream then gets no samples
      * until the radio is loaded again. */
     int spent;
@@ -212,15 +247,20 @@ int service(const char *dir, const char *self, const char *hook, volatile int *s
         if (want.what == W_DIGITAL || want.what == W_NOTHING) break;
 
         if (want.what == W_VIEW && list_open()) {
-            if (child || !paused) { finish(child); child = 0; now.what = W_NOTHING; state("paused"); }
+            if (child || !paused) {
+                if (finish(child) && view) panel = 1;
+                child = 0; now.what = W_NOTHING; state("paused");
+            }
+            if (panel) { panel = 0; panel_back(self); }
             paused = 1;
             usleep(POLL_MS * 1000);
             continue;
         }
         paused = 0;
         if (now.what == W_NOTHING) {
-            finish(child);
+            if (finish(child) && view) panel = 1;
             child = 0;
+            if (panel) { panel = 0; panel_back(self); }
             state("starting");
             const int stock = !taken;
             /* the last gate, whoever asked; after a failed load too, which may have left DJI's service running */
@@ -245,6 +285,7 @@ int service(const char *dir, const char *self, const char *hook, volatile int *s
             }
             if (want.what == W_SCAN) state("searching");
             if ((child = spawn(self, &want)) < 0) { child = 0; rc = 1; break; }
+            view = want.what == W_VIEW;
             spent |= wide;
             now = want;
             since = mono_ms();
@@ -264,6 +305,7 @@ int service(const char *dir, const char *self, const char *hook, volatile int *s
                 if (mono_ms() - since > STEADY_MS) fails = 0;
                 fails++;
                 if (now.what == W_SCAN && WIFEXITED(st) && WEXITSTATUS(st) == SCAN_DEAF) spent = 1;
+                if (WIFSIGNALED(st) && view) panel = 1;
                 if (WIFSIGNALED(st)) say("the %s died of signal %d (%d)", now.what == W_VIEW ? "picture" : "search", WTERMSIG(st), fails);
                 else say("the %s ended with %d (%d)", now.what == W_VIEW ? "picture" : "search", WEXITSTATUS(st), fails);
                 if (fails >= MAX_FAILS) { rc = 1; break; }
@@ -276,13 +318,14 @@ int service(const char *dir, const char *self, const char *hook, volatile int *s
         usleep(POLL_MS * 1000);
     }
     if (taken) gfsk_back();             /* first: it takes no time, and tgd may not leave us any */
-    finish(child);
+    if (finish(child) && view) panel = 1;
     if (taken && unfit && access(F.flying, F_OK) == 0) say("the radio is put back once the aircraft is disarmed");    /* entry.c sees to it */
     else if (taken) {
         say(rc ? "giving up, back to digital" : "back to digital");
         if (radio_stock(!*stop) == 0) unlink(F.radio);
         else rc = 1;
     }
+    if (panel) panel_back(self);        /* after the radio: that one matters more when tgd is stopping us */
     if (rc) forget_mode();
     state(rc ? "failed" : "digital");
     close(lock);
